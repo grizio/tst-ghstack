@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Simulate a long job
+        run: sleep 30
+
       - name: Validate small.txt is smaller than big.txt
         run: |
           for f in small.txt big.txt; do
