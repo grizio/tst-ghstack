@@ -11,12 +11,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate README first line
+      - name: Validate small.txt is smaller than big.txt
         run: |
-          FIRST_LINE=$(head -n 1 README.md)
-          echo "README first line: $FIRST_LINE"
-          if [ "$FIRST_LINE" != "# tst-ghstack" ]; then
-            echo "::error::The first line of README.md must be '# tst-ghstack'."
+          for f in small.txt big.txt; do
+            if [ ! -f "$f" ]; then
+              echo "::error::$f is missing."
+              exit 1
+            fi
+          done
+          SMALL_SIZE=$(wc -c < small.txt)
+          BIG_SIZE=$(wc -c < big.txt)
+          echo "small.txt: $SMALL_SIZE bytes, big.txt: $BIG_SIZE bytes"
+          if [ "$SMALL_SIZE" -ge "$BIG_SIZE" ]; then
+            echo "::error::small.txt ($SMALL_SIZE bytes) must be smaller than big.txt ($BIG_SIZE bytes)."
             exit 1
           fi
-          echo "README first line is valid."
+          echo "small.txt is smaller than big.txt."
