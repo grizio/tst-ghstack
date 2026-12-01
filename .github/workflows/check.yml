@@ -1,0 +1,22 @@
+name: Check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  merge_group:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate README first line
+        run: |
+          FIRST_LINE=$(head -n 1 README.md)
+          echo "README first line: $FIRST_LINE"
+          if [ "$FIRST_LINE" != "# tst-ghstack" ]; then
+            echo "::error::The first line of README.md must be '# tst-ghstack'."
+            exit 1
+          fi
+          echo "README first line is valid."
