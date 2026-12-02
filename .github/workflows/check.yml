@@ -6,6 +6,25 @@ on:
   merge_group:
 
 jobs:
+  # TEMPORARY: inspect the event payload to see whether merge_group carries
+  # anything that identifies the stack / last entry. Remove once done.
+  dump-event:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Dump event payload
+        run: jq . "$GITHUB_EVENT_PATH"
+      - name: Look up live stack data of the queued PR
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          PR=$(echo "$HEAD_REF" | sed -E 's#.*/pr-([0-9]+)-.*#\1#')
+          echo "head_ref=$HEAD_REF -> PR #$PR"
+          gh api "repos/${{ github.repository }}/pulls/$PR" --jq '{number, base: .base.ref, stack}'
+
   check:
     # pull_request: in a stack, only the lowest unmerged PR and the top PR (which
     # contains every change of the stack) are checked. A skipped job still
