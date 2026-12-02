@@ -7,6 +7,15 @@ on:
 
 jobs:
   check:
+    # pull_request: in a stack, only the lowest unmerged PR and the top PR (which
+    # contains every change of the stack) are checked. A skipped job still
+    # satisfies a required status check, so middle PRs are not blocked.
+    # https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests
+    if: >-
+      github.event_name == 'merge_group' ||
+      github.event.pull_request.stack == null ||
+      github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
+      github.event.pull_request.stack.position == github.event.pull_request.stack.size
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
