@@ -6,16 +6,77 @@ on:
   merge_group:
 
 jobs:
+  # merge_group: the event payload carries no stack data, so look it up live.
+  # A queue entry is skipped only when the entry right behind it in the queue
+  # is the next PR of the same stack: that entry's merge group contains this
+  # one, so it tests these changes too. Any error or doubt => run the check.
+  stack-gate:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+        run: |
+          set -euo pipefail
+          decide() { echo "skip=$1" >> "$GITHUB_OUTPUT"; echo "decision: skip=$1 ($2)"; exit 0; }
+
+          PR=$(sed -nE 's#.*/pr-([0-9]+)-[0-9a-f]+$#\1#p' <<< "$HEAD_REF")
+          [ -n "$PR" ] || decide false "cannot parse PR number from $HEAD_REF"
+          BRANCH=${BASE_REF#refs/heads/}
+
+          STACK=$(gh api "repos/$REPO/pulls/$PR" --jq '.stack // empty')
+          echo "PR #$PR stack: ${STACK:-none}"
+          [ -n "$STACK" ] || decide false "PR #$PR is not in a stack"
+          STACK_ID=$(jq -r .id <<< "$STACK")
+          POS=$(jq -r .position <<< "$STACK")
+          SIZE=$(jq -r .size <<< "$STACK")
+          [ "$POS" -lt "$SIZE" ] || decide false "PR #$PR is the top of its stack"
+
+          QUEUE=$(gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" -f branch="$BRANCH" -f query='
+            query($owner: String!, $name: String!, $branch: String!) {
+              repository(owner: $owner, name: $name) {
+                mergeQueue(branch: $branch) {
+                  entries(first: 100) { nodes { position pullRequest { number } } }
+                }
+              }
+            }' --jq '[.data.repository.mergeQueue.entries.nodes | sort_by(.position)[] | .pullRequest.number]')
+          echo "merge queue: $QUEUE"
+          NEXT=$(jq -r --argjson pr "$PR" 'index($pr) as $i | if $i == null then empty else .[$i + 1] // empty end' <<< "$QUEUE")
+          [ -n "$NEXT" ] || decide false "no queue entry behind PR #$PR"
+
+          NEXT_STACK=$(gh api "repos/$REPO/pulls/$NEXT" --jq '.stack // empty')
+          echo "next entry PR #$NEXT stack: ${NEXT_STACK:-none}"
+          [ -n "$NEXT_STACK" ] || decide false "PR #$NEXT is not in a stack"
+          if [ "$(jq -r .id <<< "$NEXT_STACK")" = "$STACK_ID" ] && \
+             [ "$(jq -r .position <<< "$NEXT_STACK")" -eq $((POS + 1)) ]; then
+            decide true "PR #$NEXT (next in stack) is queued right behind PR #$PR"
+          fi
+          decide false "PR #$NEXT is not the next PR of PR #$PR's stack"
+
   check:
+    needs: stack-gate
     # pull_request: in a stack, only the lowest unmerged PR and the top PR (which
     # contains every change of the stack) are checked. A skipped job still
     # satisfies a required status check, so middle PRs are not blocked.
     # https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests
+    # merge_group: run unless stack-gate decided to skip (a failed gate => run).
     if: >-
-      github.event_name == 'merge_group' ||
-      github.event.pull_request.stack == null ||
-      github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
-      github.event.pull_request.stack.position == github.event.pull_request.stack.size
+      always() && (
+        (github.event_name == 'merge_group' && needs.stack-gate.outputs.skip != 'true') ||
+        (github.event_name == 'pull_request' && (
+          github.event.pull_request.stack == null ||
+          github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
+          github.event.pull_request.stack.position == github.event.pull_request.stack.size))
+      )
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
