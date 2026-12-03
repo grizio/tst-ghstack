@@ -3,80 +3,22 @@ name: Check
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
-  merge_group:
+  # Manual run: pick the PR's head branch in "Use workflow from" (or
+  # `gh workflow run Check --ref <branch>`). The runs then attach to that
+  # branch's head commit, so they count as the PR's check.
+  workflow_dispatch:
 
 jobs:
-  # merge_group: the event payload carries no stack data, so look it up live.
-  # A queue entry is skipped only when the entry right behind it in the queue
-  # is the next PR of the same stack: that entry's merge group contains this
-  # one, so it tests these changes too. Any error or doubt => run the check.
-  stack-gate:
-    if: github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      skip: ${{ steps.decide.outputs.skip }}
-    steps:
-      - id: decide
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          HEAD_REF: ${{ github.event.merge_group.head_ref }}
-          BASE_REF: ${{ github.event.merge_group.base_ref }}
-        run: |
-          set -euo pipefail
-          decide() { echo "skip=$1" >> "$GITHUB_OUTPUT"; echo "decision: skip=$1 ($2)"; exit 0; }
-
-          PR=$(sed -nE 's#.*/pr-([0-9]+)-[0-9a-f]+$#\1#p' <<< "$HEAD_REF")
-          [ -n "$PR" ] || decide false "cannot parse PR number from $HEAD_REF"
-          BRANCH=${BASE_REF#refs/heads/}
-
-          STACK=$(gh api "repos/$REPO/pulls/$PR" --jq '.stack // empty')
-          echo "PR #$PR stack: ${STACK:-none}"
-          [ -n "$STACK" ] || decide false "PR #$PR is not in a stack"
-          STACK_ID=$(jq -r .id <<< "$STACK")
-          POS=$(jq -r .position <<< "$STACK")
-          SIZE=$(jq -r .size <<< "$STACK")
-          [ "$POS" -lt "$SIZE" ] || decide false "PR #$PR is the top of its stack"
-
-          QUEUE=$(gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" -f branch="$BRANCH" -f query='
-            query($owner: String!, $name: String!, $branch: String!) {
-              repository(owner: $owner, name: $name) {
-                mergeQueue(branch: $branch) {
-                  entries(first: 100) { nodes { position pullRequest { number } } }
-                }
-              }
-            }' --jq '[.data.repository.mergeQueue.entries.nodes | sort_by(.position)[] | .pullRequest.number]')
-          echo "merge queue: $QUEUE"
-          NEXT=$(jq -r --argjson pr "$PR" 'index($pr) as $i | if $i == null then empty else .[$i + 1] // empty end' <<< "$QUEUE")
-          [ -n "$NEXT" ] || decide false "no queue entry behind PR #$PR"
-
-          NEXT_STACK=$(gh api "repos/$REPO/pulls/$NEXT" --jq '.stack // empty')
-          echo "next entry PR #$NEXT stack: ${NEXT_STACK:-none}"
-          [ -n "$NEXT_STACK" ] || decide false "PR #$NEXT is not in a stack"
-          if [ "$(jq -r .id <<< "$NEXT_STACK")" = "$STACK_ID" ] && \
-             [ "$(jq -r .position <<< "$NEXT_STACK")" -eq $((POS + 1)) ]; then
-            decide true "PR #$NEXT (next in stack) is queued right behind PR #$PR"
-          fi
-          decide false "PR #$NEXT is not the next PR of PR #$PR's stack"
-
   check:
-    needs: stack-gate
     # pull_request: in a stack, only the lowest unmerged PR and the top PR (which
-    # contains every change of the stack) are checked. A skipped job still
-    # satisfies a required status check, so middle PRs are not blocked.
+    # contains every change of the stack) are checked. Middle PRs are skipped;
+    # stack-gate keeps a PR from merging while a PR below it has only skipped runs.
     # https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests
-    # merge_group: run unless stack-gate decided to skip (a failed gate => run).
     if: >-
-      always() && (
-        (github.event_name == 'merge_group' && needs.stack-gate.outputs.skip != 'true') ||
-        (github.event_name == 'pull_request' && (
-          github.event.pull_request.stack == null ||
-          github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
-          github.event.pull_request.stack.position == github.event.pull_request.stack.size))
-      )
+      github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.stack == null ||
+      github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
+      github.event.pull_request.stack.position == github.event.pull_request.stack.size
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,3 +39,95 @@ jobs:
             exit 1
           fi
           echo "small.txt is smaller than big.txt."
+
+  # Fails unless every open PR below this one in its stack has a successful,
+  # non-skipped `check` run on its current head commit. Make it a required check.
+  # Unstacked and lowest PRs have nothing below them: the job is skipped, which
+  # satisfies a required check.
+  stack-gate:
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.event.pull_request.stack != null &&
+        github.event.pull_request.stack.base.ref != github.event.pull_request.base.ref)
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          OWNER=${REPO%/*}
+
+          # Open PR whose head is branch $1: "number sha base_ref head_ref", or nothing.
+          pr_by_head() {
+            gh api "repos/$REPO/pulls?state=open&head=$OWNER:$1" \
+              --jq 'first(.[]) | "\(.number) \(.head.sha) \(.base.ref) \(.head.ref)"'
+          }
+
+          # Live data: a re-run of this job reuses the original event payload.
+          if [ "$EVENT" = pull_request ]; then
+            PR=$PR_NUMBER
+          else
+            PR=$(pr_by_head "$REF_NAME" | cut -d' ' -f1)
+            [ -n "$PR" ] || { echo "No open PR for $REF_NAME: nothing to gate."; exit 0; }
+          fi
+          PR_JSON=$(gh api "repos/$REPO/pulls/$PR")
+          STACK_BASE=$(jq -r '.stack.base.ref // empty' <<< "$PR_JSON")
+          BASE=$(jq -r .base.ref <<< "$PR_JSON")
+          [ -n "$STACK_BASE" ] || { echo "PR #$PR is not in a stack."; exit 0; }
+
+          # Walk down the stack: each PR's base branch is the head of the PR below.
+          LOWER=()
+          REF=$BASE
+          while [ "$REF" != "$STACK_BASE" ]; do
+            [ "${#LOWER[@]}" -lt 100 ] || { echo "::error::Stack walk did not end."; exit 1; }
+            ENTRY=$(pr_by_head "$REF")
+            [ -n "$ENTRY" ] || { echo "::error::No open PR has head $REF (base of the PR above)."; exit 1; }
+            LOWER+=("$ENTRY")
+            REF=$(cut -d' ' -f3 <<< "$ENTRY")
+          done
+          [ "${#LOWER[@]}" -gt 0 ] || { echo "PR #$PR is the lowest PR of its stack."; exit 0; }
+
+          # Latest non-skipped `check` run on a commit: success, failure, ...,
+          # pending (queued, running, or no run yet), or skipped (only skipped runs).
+          check_state() {
+            gh api "repos/$REPO/commits/$1/check-runs?check_name=check&filter=all&per_page=100" --jq '
+              .check_runs as $all
+              | [$all[] | select(.conclusion != "skipped")] | sort_by(.id) | last
+              | if . == null then (if ($all | length) == 0 then "pending" else "skipped" end)
+                elif .status != "completed" then "pending"
+                else .conclusion end'
+          }
+
+          # PRs of one push are checked concurrently: wait for runs still going.
+          DEADLINE=$((SECONDS + 600))
+          while :; do
+            BAD=0; PENDING=0
+            for ENTRY in "${LOWER[@]}"; do
+              read -r NUM SHA _ HEAD <<< "$ENTRY"
+              STATE=$(check_state "$SHA")
+              echo "PR #$NUM ($HEAD @ ${SHA:0:7}): $STATE"
+              case $STATE in
+                success) ;;
+                pending) PENDING=1 ;;
+                skipped)
+                  BAD=1
+                  echo "::error::PR #$NUM did not run the check job. Run the Check workflow manually on branch $HEAD, then re-run this job." ;;
+                *)
+                  BAD=1
+                  echo "::error::The check job of PR #$NUM ended in '$STATE'." ;;
+              esac
+            done
+            [ "$BAD" -eq 0 ] || exit 1
+            [ "$PENDING" -eq 1 ] || { echo "Every PR below #$PR ran the check job."; exit 0; }
+            [ "$SECONDS" -lt "$DEADLINE" ] || { echo "::error::Timed out waiting for the check job of a PR below #$PR."; exit 1; }
+            echo "Waiting for pending runs..."
+            sleep 20
+          done
