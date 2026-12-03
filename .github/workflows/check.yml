@@ -3,6 +3,7 @@ name: Check
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
+  merge_group:
   # Manual run: pick the PR's head branch in "Use workflow from" (or
   # `gh workflow run Check --ref <branch>`). The runs then attach to that
   # branch's head commit, so they count as the PR's check.
@@ -15,9 +16,10 @@ jobs:
     # stack-gate keeps a PR from merging while a PR below it has only skipped runs.
     # https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests
     # A re-run (run_attempt > 1) always checks, so "Re-run job" on a skipped
-    # middle PR gives it a real run.
+    # middle PR gives it a real run. Every merge group is checked.
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'merge_group' ||
       github.run_attempt > 1 ||
       github.event.pull_request.stack == null ||
       github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref ||
@@ -46,7 +48,8 @@ jobs:
   # Fails unless every open PR below this one in its stack has a successful,
   # non-skipped `check` run on its current head commit. Make it a required check.
   # Unstacked and lowest PRs have nothing below them: the job is skipped, which
-  # satisfies a required check.
+  # satisfies a required check. Skipped in merge groups: the gate already held
+  # each PR before it could be queued.
   stack-gate:
     if: >-
       github.event_name == 'workflow_dispatch' || (
